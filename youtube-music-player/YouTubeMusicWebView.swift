@@ -473,6 +473,15 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                 ?? Bundle.main.url(forResource: name, withExtension: "js"))
                 .flatMap { try? String(contentsOf: $0, encoding: .utf8) }
         }
+        // Stream smoother MUST inject at document START (all other scripts are
+        // document-end): its fetch hook has to see the first /youtubei/v1/player call
+        // and its MediaSource/SourceBuffer prototype patches must precede YT's player
+        // boot. See .claude/plans/seamless-mode-switch.md.
+        if let smootherSrc = loadJS("stream-smoother", "visualizer") {
+            config.userContentController.addUserScript(
+                WKUserScript(source: smootherSrc, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+        }
+
         // Worklet source for visualizer.js. A worklet must load into the
         // AudioWorklet context (not the page), so we hand its source over as a
         // string and let visualizer.js build a blob: module from it. base64 +
@@ -498,6 +507,406 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                     WKUserScript(source: src, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
             }
         }
+
+        #if DEBUG
+        // Song<->Video toggle probe (debug builds, YTM_TOGGLE_PROBE=1 launches only).
+        // Self-driving: navigates to a video-backed track, toggles Video->Song->Video,
+        // logs media-element events + rAF frame gaps, and NSLogs the result via the
+        // perfProbe handler. Measures the stream-swap hiccup inside the real app so it
+        // can be compared against the plain-Chrome baseline.
+        if ProcessInfo.processInfo.environment["YTM_TOGGLE_PROBE"] == "1" {
+            config.userContentController.add(context.coordinator, name: "perfProbe")
+            // A/B seed: the smoother reads __smootherFlags at document START, so the
+            // all-off control seed must be installed before it. The probe enables the
+            // flags mid-run (treatment phase) — bridge checks its flag per swap and
+            // loudness lazy-installs on the first enabled swap, so runtime enable works.
+            // Mutate-in-place when the smoother already created its flags object (user
+            // scripts share addition order, and the smoother captures its own reference
+            // — replacing the global would leave the smoother reading stale defaults).
+            config.userContentController.addUserScript(WKUserScript(
+                source: "(function(){var f=window.__smootherFlags;if(f){f.bridge=false;f.loudness=false;f.diag=true;}else{window.__smootherFlags={bridge:false,loudness:false,diag:true};}})();",
+                injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            config.userContentController.addUserScript(WKUserScript(source: #"""
+            (function () {
+                if (window.__probeInstalled) return; window.__probeInstalled = true;
+                var log = [];
+                function L(tag, extra) { var e = Object.assign({ t: +performance.now().toFixed(1), tag: tag }, extra || {}); log.push(e); }
+                var EV = ['loadstart','loadedmetadata','canplay','seeking','seeked','waiting','stalled','playing','pause','play','emptied','durationchange'];
+                function wire(v) { if (v.__pw) return; v.__pw = true; EV.forEach(function (ev) { v.addEventListener(ev, function () { L(ev, { ct: +v.currentTime.toFixed(3), rs: v.readyState }); }); }); }
+                document.querySelectorAll('video').forEach(wire);
+                new MutationObserver(function () { document.querySelectorAll('video').forEach(wire); }).observe(document.documentElement, { childList: true, subtree: true });
+                var last = performance.now();
+                (function loop() { var n = performance.now(); if (n - last > 100) L('FRAME_GAP', { gap: +(n - last).toFixed(0) }); last = n; requestAnimationFrame(loop); })();
+                document.addEventListener('ytm-swapfade', function (e) { L('FADE_' + (e.detail && e.detail.phase), {}); });
+                document.addEventListener('ytm-smoother', function (e) { L('SMOOTHER', e.detail); });
+                // RMS trace from the native AudioTap feed (interleaved stereo Float32,
+                // base64, ~60Hz batches). We own __milkFeed: the visualizer UI is never
+                // activated in a probe run, only the native capture (modeOn).
+                //
+                // CAPTURE time, not receipt time (spec R13 addendum). u2 stamped each batch
+                // with performance.now() at receipt: a batch is up to ~85ms of audio
+                // collapsed into one point, and evaluateJavaScript deliveries bunch up behind
+                // WebContent main-thread stalls (FRAME_GAPs of 100-190ms around every swap),
+                // so maxGap 50-413ms was delivery jitter, not missing audio (per-window
+                // point counts matched the ~60Hz cadence). Now the native side passes the
+                // host time of each batch's first/last frame plus its send time; the page
+                // maps host ms onto performance.now() via offset = min(receipt - send)
+                // over all feeds (the tightest delivery seen), and places a point every
+                // 10ms of audio at its own capture time.
+                var rms = [];      // {t: capture ms (page timebase), v: rms, st: stamped}
+                var pcm = [];      // {t, d: Float32Array mono ~6kHz, sr}, ~12s retained
+                var pcmSamples = 0;
+                var clk = { feeds: 0, unstamped: 0, off: null, hist: [], lat: [], breaks: [], remaps: 0, lastFeedAt: 0 };
+                // Trusted only when the offset's CUMULATIVE movement over the last 100 feeds
+                // is <= 2ms (codex diff review #1: many sub-2ms improvements used to add up
+                // to hundreds of ms while still reading "stable").
+                function clockOk() {
+                    var h = clk.hist;
+                    return clk.off !== null && h.length > 100 && Math.abs(h[h.length - 1] - h[h.length - 101]) <= 2;
+                }
+                // Every stamped sample keeps its host time (h); when the offset moves, all
+                // retained samples are re-placed with the new mapping, so no window ever
+                // mixes two mappings.
+                function remap() {
+                    clk.remaps++;
+                    for (var i = 0; i < rms.length; i++) if (rms[i].h !== null) rms[i].t = +(rms[i].h + clk.off).toFixed(1);
+                    for (var j = 0; j < pcm.length; j++) if (pcm[j].h !== null) pcm[j].t = pcm[j].h + clk.off;
+                    rms.sort(function (a, b) { return a.t - b.t; });
+                    pcm.sort(function (a, b) { return a.t - b.t; });
+                    for (var k = 0; k < clk.breaks.length; k++) clk.breaks[k].t = clk.breaks[k].h + clk.off;
+                }
+                window.__milkFeed = function (b64, firstMs, lastMs, sendMs, rate) {
+                    try {
+                        var now = performance.now();
+                        var bin = atob(b64), u8 = new Uint8Array(bin.length);
+                        for (var i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+                        var f = new Float32Array(u8.buffer);
+                        rate = rate > 0 ? rate : 48000;
+                        var frames = f.length >> 1, t0;
+                        clk.lastFeedAt = now;
+                        var h0 = null;
+                        if (firstMs > 0 && sendMs > 0) {
+                            clk.feeds++;
+                            var d0 = now - sendMs;
+                            if (clk.off === null) clk.off = d0;
+                            else if (d0 < clk.off) { clk.off = d0; remap(); }
+                            clk.hist.push(clk.off); if (clk.hist.length > 400) clk.hist.shift();
+                            h0 = firstMs;
+                            t0 = firstMs + clk.off;
+                            clk.lat.push(now - t0); if (clk.lat.length > 4000) clk.lat.shift();
+                            // Capture discontinuity inside the batch (frames contiguous in the
+                            // ring, host times not): a real hole, never silence.
+                            if (lastMs > 0) {
+                                var span = lastMs - firstMs, expect = (frames - 1) / rate * 1000;
+                                if (Math.abs(span - expect) > 5) clk.breaks.push({ t: t0, h: firstMs, ms: +(span - expect).toFixed(1) });
+                            }
+                        } else { clk.unstamped++; t0 = now - frames / rate * 1000; }
+                        var W = Math.max(1, Math.round(rate / 100));     // 10ms of frames
+                        // Keep the series in capture order (coverage/silence/onset walk it in
+                        // order); a batch delivered out of order is merged by a sort.
+                        var outOfOrder = rms.length && t0 < rms[rms.length - 1].t;
+                        for (var s0 = 0; s0 < frames; s0 += W) {
+                            var e0 = Math.min(frames, s0 + W), acc = 0;
+                            for (var j = s0 * 2; j < e0 * 2; j++) acc += f[j] * f[j];
+                            var dt = s0 / rate * 1000;
+                            rms.push({ t: +(t0 + dt).toFixed(1), h: h0 === null ? null : h0 + dt, v: Math.sqrt(acc / ((e0 - s0) * 2)), st: h0 !== null });
+                        }
+                        if (outOfOrder) rms.sort(function (a, b) { return a.t - b.t; });
+                        while (rms.length > 30000) rms.shift();
+                        // Mono ~6kHz downmix for the duplication metric.
+                        var stride = Math.max(1, Math.round(rate / 6000)), n = Math.floor(frames / stride);
+                        var d = new Float32Array(n);
+                        for (var k = 0; k < n; k++) { var idx = k * stride * 2; d[k] = (f[idx] + f[idx + 1]) * 0.5; }
+                        pcm.push({ t: t0, h: h0, d: d, sr: rate / stride }); pcmSamples += n;
+                        while (pcmSamples > 6000 * 12) { pcmSamples -= pcm[0].d.length; pcm.shift(); }
+                    } catch (e) {}
+                };
+                // Flatten PCM in [t0,t1] (capture-time ms) into one array at ~6kHz.
+                function pcmWindow(t0, t1) {
+                    var out = [];
+                    for (var i = 0; i < pcm.length; i++) {
+                        var b = pcm[i], perMs = b.sr / 1000, durMs = b.d.length / perMs;
+                        if (b.t + durMs < t0 || b.t > t1) continue;
+                        for (var k = 0; k < b.d.length; k++) {
+                            var st = b.t + k / perMs;
+                            if (st >= t0 && st <= t1) out.push(b.d[k]);
+                        }
+                    }
+                    return out;
+                }
+                // Does the tail of what played BEFORE the audible transition repeat
+                // after it? Max normalized cross-correlation of A (last 400ms pre) vs
+                // B (900ms post) over lags 0..700ms. Duplication = high corr at a lag.
+                function dupMetric(tRelease) {
+                    var A = pcmWindow(tRelease - 450, tRelease - 50);
+                    var B = pcmWindow(tRelease, tRelease + 900);
+                    if (A.length < 1200 || B.length < 3000) return { corr: -1, lagMs: -1, note: 'insufficient-pcm' };
+                    var aN = 0; for (var i = 0; i < A.length; i++) aN += A[i] * A[i];
+                    if (aN < 1e-6) return { corr: -1, lagMs: -1, note: 'silent-tail' };
+                    var best = 0, bestLag = 0;
+                    for (var L = 0; L + A.length <= B.length; L += 2) {
+                        var dot = 0, bN = 0;
+                        for (var j = 0; j < A.length; j++) { dot += A[j] * B[j + L]; bN += B[j + L] * B[j + L]; }
+                        if (bN < 1e-6) continue;
+                        var r = dot / Math.sqrt(aN * bN);
+                        if (r > best) { best = r; bestLag = L; }
+                    }
+                    return { corr: +best.toFixed(3), lagMs: Math.round(bestLag / 6) };
+                }
+                function post(m) { try { webkit.messageHandlers.perfProbe.postMessage(m); } catch (e) {} }
+                function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+                function v() { return document.querySelector('video'); }
+                // Longest continuous sub-threshold run inside [t0,t1] (ms). Threshold is
+                // reported raw alongside so the analysis can recalibrate offline.
+                var TH = 0.003;
+                function silentMs(t0, t1) {
+                    var start = null, prev = null, longest = 0;
+                    rms.forEach(function (p) {
+                        if (p.t < t0 || p.t > t1) return;
+                        if (p.v < TH) { if (start === null) start = p.t; prev = p.t; }
+                        else if (start !== null) { longest = Math.max(longest, prev - start); start = null; }
+                    });
+                    if (start !== null) longest = Math.max(longest, prev - start);
+                    return longest;
+                }
+                // A window counts only if the feed actually covered it: points at both
+                // edges and no hole wider than ~1.5 batches. A dropped stretch of RMS
+                // reads exactly like silence (or like no silence), so an uncovered
+                // window can neither pass nor fail anything.
+                // Coverage is judged on CAPTURE time, and only when the capture->page
+                // mapping is trusted, every point in the window is stamped, and no capture
+                // discontinuity falls inside it. The 25ms rule is unchanged (points are
+                // 10ms apart when the capture is contiguous).
+                function coverage(t0, t1) {
+                    var pts = rms.filter(function (p) { return p.t >= t0 && p.t <= t1; });
+                    if (!pts.length) return { valid: false, n: 0, maxGap: null, edge0: null, edge1: null, why: 'no-points' };
+                    var maxGap = 0;
+                    for (var i = 1; i < pts.length; i++) maxGap = Math.max(maxGap, pts[i].t - pts[i - 1].t);
+                    var edge0 = +(pts[0].t - t0).toFixed(1), edge1 = +(t1 - pts[pts.length - 1].t).toFixed(1);
+                    var stamped = pts.every(function (p) { return p.st; });
+                    var brk = clk.breaks.some(function (b) { return b.t >= t0 - 100 && b.t <= t1; });
+                    var why = !clockOk() ? 'clock-unmapped' : !stamped ? 'unstamped' : brk ? 'capture-break'
+                        : (edge0 > 25 || edge1 > 25 || maxGap > 25) ? 'gap' : null;
+                    return { valid: !why, n: pts.length, maxGap: +maxGap.toFixed(1), edge0: edge0, edge1: edge1, why: why };
+                }
+                // Probe-internal handle for offline checks of the timing math (debug only).
+                window.__probeDbg = { coverage: coverage, clockOk: clockOk, silentMs: silentMs, rms: rms, clk: clk };
+                function pct(a, q) { if (!a.length) return null; var b = a.slice().sort(function (x, y) { return x - y; }); return +b[Math.min(b.length - 1, Math.floor(q * b.length))].toFixed(1); }
+                // Audible onset after the outgoing release. The tap reads the output
+                // pipeline, so the outgoing tail can still be above threshold for a few
+                // batches after `emptied`: onset is the first loud point after the first
+                // quiet one. No quiet point within 600ms = no OBSERVED dip — reported as
+                // noDip with onsetTs null, never a synthesized onset at release: the
+                // caller then demands coverage through release+600ms, so a hole in the
+                // feed can't pass as "no gap" (codex diff review r2 #4).
+                // quietTs: where the silence STARTS (first quiet point after release). In
+                // a control row the outgoing element stops at its `emptied`, so quietTs -
+                // release estimates the JS-event -> tap-capture lag; with the bridge, it
+                // says which side of release a residual gap sits on.
+                function onsetAfter(tRel) {
+                    var quietSeen = false, quietTs = null;
+                    for (var i = 0; i < rms.length; i++) {
+                        var p = rms[i];
+                        if (p.t < tRel) continue;
+                        if (p.t > tRel + 600 && !quietSeen) return { onsetTs: null, onsetMs: 0, dip: false, noDip: true, quietTs: null };
+                        if (p.v < TH) { if (!quietSeen) quietTs = p.t; quietSeen = true; }
+                        else if (quietSeen) return { onsetTs: p.t, onsetMs: p.t - tRel, dip: true, quietTs: quietTs };
+                        if (p.t > tRel + 3000) break;
+                    }
+                    return { onsetTs: null, onsetMs: null, dip: quietSeen, noDip: false, quietTs: quietTs };
+                }
+                function btn(c) { return document.querySelector('.av-toggle button.' + c); }
+                var intentLeadMs = 600;
+                var treatLeadMs = 3000;
+                // Realistic hover path: the pointer reaches the button well before the
+                // press. pointerenter does not bubble; the smoother listens in capture
+                // on document, so dispatching on the button reaches it either way.
+                function hover(b) {
+                    ['pointerover', 'pointerenter'].forEach(function (type) {
+                        try { b.dispatchEvent(new PointerEvent(type, { bubbles: type === 'pointerover', composed: true, pointerType: 'mouse', isPrimary: true })); } catch (e) {}
+                    });
+                }
+                function smootherSince(t0) { return log.filter(function (e) { return e.tag === 'SMOOTHER' && e.t >= t0; }); }
+                function find(evs, mod, ev) { for (var i = 0; i < evs.length; i++) if (evs[i].module === mod && evs[i].event === ev) return evs[i]; return null; }
+                async function toggle(cls, label, intent, leadMs) {
+                    var tHover = performance.now();
+                    if (intent) { hover(btn(cls)); await sleep(leadMs || intentLeadMs); }
+                    var t0 = performance.now();
+                    var pre = smootherSince(tHover).filter(function (e) { return e.t < t0; });
+                    var wReady = null;
+                    for (var pi = 0; pi < pre.length; pi++) if (pre[pi].module === 'bridge' && pre[pi].event === 'warm-ready') wReady = pre[pi];
+                    L('CLICK ' + label, { ct: +v().currentTime.toFixed(3), intent: !!intent });
+                    post('progress ' + label);
+                    btn(cls).click();
+                    await sleep(6000);
+                    var evs = smootherSince(t0);
+                    var relEv = find(evs, 'swap', 'released');
+                    // Control runs have the smoother's bridge off but the foundation still
+                    // tracks release; fall back to the first media `emptied` otherwise.
+                    var tRelease = relEv ? relEv.t : 0;
+                    if (!tRelease) for (var i = 0; i < log.length; i++) if (log[i].t >= t0 && log[i].tag === 'emptied') { tRelease = log[i].t; break; }
+                    var on = tRelease ? onsetAfter(tRelease) : { onsetTs: null, onsetMs: null, dip: null };
+                    var w0 = tRelease - 50, w1 = on.onsetTs !== null ? on.onsetTs + 100 : tRelease + 600;
+                    var cov = tRelease ? coverage(w0, w1) : { valid: false, n: 0 };
+                    // Neither an onset nor a covered no-dip span: nothing was measured.
+                    if (on.onsetTs === null && !on.noDip) cov.valid = false;
+                    var start = find(evs, 'bridge', 'start'), aud = find(evs, 'bridge', 'audible'), adopt = find(evs, 'bridge', 'warm-adopt');
+                    var endEv = null;
+                    for (var k = 0; k < evs.length; k++) if (evs[k].module === 'bridge' && (evs[k].event === 'end' || evs[k].event === 'abort')) { endEv = evs[k]; break; }
+                    L('GAP ' + label, {
+                        valid: cov.valid, coverage: JSON.stringify(cov),
+                        silentMs: cov.valid ? silentMs(w0, w1) : null,
+                        onsetMs: cov.valid ? on.onsetMs : null, dip: on.dip,
+                        silentMsWide: silentMs(t0, t0 + 3500), rmsPoints: rms.length
+                    });
+                    // The audible transition is align-release when the hold ran, else handover.
+                    var rel = null, hand = null;
+                    for (var j = log.length - 1; j >= 0; j--) {
+                        var e = log[j];
+                        if (e.tag !== 'SMOOTHER' || e.t < t0) continue;
+                        if (!rel && e.module === 'bridge' && e.event === 'align-release') rel = e;
+                        if (!hand && e.module === 'swap' && e.event === 'handover') hand = e;
+                    }
+                    var tRel = rel ? rel.t : (hand ? hand.t : 0);
+                    var dup = tRel ? dupMetric(tRel) : null;
+                    if (dup) L('DUP ' + label, dup);
+                    L('ROW ' + label, {
+                        intent: !!intent, leadMs: intent ? (leadMs || intentLeadMs) : null,
+                        warmRun: !!(window.__smootherFlags && window.__smootherFlags.warmRun), warm: start ? start.warm : null,
+                        running: adopt && 'running' in adopt ? adopt.running : null, notReadyReason: adopt ? adopt.notReadyReason || null : null,
+                        // R16: which branch a not-ready warm run took (cold = discarded after
+                        // playing; prime = never played, R11' prime path).
+                        fallback: evs.some(function (e) { return e.module === 'bridge' && e.event === 'warm-discard' && e.reason === 'not-ready-played'; }) ? 'cold'
+                            : (adopt && adopt.running === false ? 'prime' : null),
+                        warmReadyMs: wReady ? wReady.sinceBuildMs : null, adoptDriftMs: adopt && 'driftMs' in adopt ? adopt.driftMs : null,
+                        clickToReleaseMs: tRelease ? Math.round(tRelease - t0) : null,
+                        releaseToStartMs: start ? start.releaseToStartMs : null,
+                        emptiedToAudibleMs: aud ? aud.emptiedToAudibleMs : null,
+                        onsetMs: cov.valid ? on.onsetMs : null,
+                        silentMs: cov.valid ? silentMs(w0, w1) : null,
+                        noDip: !!on.noDip, verdict: cov.valid ? 'VALID' : 'INCONCLUSIVE', covWhy: cov.why || null,
+                        offAtEval: clk.off === null ? null : +clk.off.toFixed(2),
+                        silenceStartMs: cov.valid && on.quietTs !== null && on.quietTs !== undefined ? +(on.quietTs - tRelease).toFixed(1) : null,
+                        warmVolFloor: window.__streamSmoother ? window.__streamSmoother.bridgeTuning.warmVolFloor || 0 : null,
+                        dupCorr: dup ? dup.corr : null, dupLagMs: dup ? dup.lagMs : null,
+                        end: endEv ? endEv.event + ':' + endEv.reason : null
+                    });
+                }
+                // Position-matched pairs: same seek target + settle before every pair so
+                // musical dynamics don't skew the RMS comparison.
+                async function seekSettle(sec) { try { v().currentTime = sec; } catch (e) {} await sleep(2500); }
+                async function run() {
+                    post('probe installed on ' + location.pathname);
+                    setInterval(function () { var x = v(); post('hb ' + (x ? 'rs=' + x.readyState + ' paused=' + x.paused + ' ct=' + x.currentTime.toFixed(1) : 'novideo') + ' rms=' + rms.length + ' feeds=' + clk.feeds + ' feedAgo=' + (clk.lastFeedAt ? Math.round(performance.now() - clk.lastFeedAt) : -1) + ' clockOk=' + clockOk() + ' log=' + log.length + ' vis=' + document.visibilityState); }, 5000);
+                    await sleep(8000);
+                    if (!/watch/.test(location.pathname)) { post('navigating to watch page'); location.href = 'https://music.youtube.com/watch?v=i3Jv9fNPjgk'; return; }
+                    for (var i = 0; i < 40 && !(v() && v().readyState >= 3 && !v().paused && v().currentTime > 2); i++) {
+                        if (i === 5 && v() && v().paused) { var b = document.querySelector('ytmusic-player-bar #play-pause-button'); if (b) b.click(); }
+                        await sleep(500);
+                    }
+                    if (!(v() && v().readyState >= 3 && !v().paused)) { post('FAIL: playback never started; log=' + JSON.stringify(log)); return; }
+                    if (!btn('song-button') || !btn('video-button')) { post('FAIL: toggle not found'); return; }
+                    // The native tap occasionally misses its first start (process-tap
+                    // race right after launch) — retry until PCM actually flows.
+                    for (var ta = 0; ta < 6 && !rms.length; ta++) {
+                        try { webkit.messageHandlers.visualizer.postMessage({ action: 'modeOn' }); } catch (e) {}
+                        await sleep(2500);
+                        if (!rms.length) { try { webkit.messageHandlers.visualizer.postMessage({ action: 'modeOff' }); } catch (e) {} await sleep(800); }
+                    }
+                    if (!rms.length) L('RMS_UNAVAILABLE', {});
+                    log.length = 0;
+                    L('PHASE control', { flags: JSON.stringify(window.__smootherFlags) });
+                    await seekSettle(60);
+                    await toggle('song-button', 'ctrl-song', true);
+                    await toggle('video-button', 'ctrl-video', true);
+                    window.__smootherFlags.bridge = true;
+                    window.__smootherFlags.loudness = true;
+                    // Treatment = the warm RUN (spec R9'-R15). It is default-off in the
+                    // shipped smoother; the probe turns it on here so it gets measured.
+                    // Long lead first: the run needs build + seek + play + clock settle
+                    // (~0.8-1.1s in headless WebKit) before it is running-ready.
+                    window.__smootherFlags.warmRun = true;
+                    L('PHASE treatment', { flags: JSON.stringify(window.__smootherFlags), leadMs: treatLeadMs });
+                    await seekSettle(60);
+                    await toggle('song-button', 'treat-song', true, treatLeadMs);
+                    await toggle('video-button', 'treat-video', true, treatLeadMs);
+                    await seekSettle(60);
+                    await toggle('song-button', 'treat2-song', true, treatLeadMs);
+                    await toggle('video-button', 'treat2-video', true, treatLeadMs);
+                    // (A) volume-floor experiment: is the ~160ms floor after a running unmute
+                    // WebKit idling a volume-0 element? Same long hover, floor 1e-4 (-80dB).
+                    window.__streamSmoother.bridgeTuning.warmVolFloor = 1e-4;
+                    L('PHASE floor', { warmVolFloor: 1e-4, leadMs: treatLeadMs });
+                    await seekSettle(60);
+                    await toggle('song-button', 'floor-song', true, treatLeadMs);
+                    await toggle('video-button', 'floor-video', true, treatLeadMs);
+                    await seekSettle(60);
+                    await toggle('song-button', 'floor2-song', true, treatLeadMs);
+                    await toggle('video-button', 'floor2-video', true, treatLeadMs);
+                    window.__streamSmoother.bridgeTuning.warmVolFloor = 0;
+                    // Realistic short hover with the run on: shows whether it is ready in
+                    // time or falls back (warm-adopt notReadyReason).
+                    L('PHASE treat-short', { leadMs: intentLeadMs });
+                    await seekSettle(60);
+                    await toggle('song-button', 'short-song', true, intentLeadMs);
+                    await toggle('video-button', 'short-video', true, intentLeadMs);
+                    // Revision 2 warm (prime) path, same lead, for the A/B.
+                    window.__smootherFlags.warmRun = false;
+                    L('PHASE prime', { flags: JSON.stringify(window.__smootherFlags) });
+                    await seekSettle(60);
+                    await toggle('song-button', 'prime-song', true, intentLeadMs);
+                    await toggle('video-button', 'prime-video', true, intentLeadMs);
+                    // Cold fallback: no intent, so no warm build — the pre-warm path must
+                    // still bridge exactly as before.
+                    L('PHASE cold', {});
+                    await seekSettle(60);
+                    await toggle('song-button', 'cold-song', false);
+                    await toggle('video-button', 'cold-video', false);
+                    L('PHASE rapid', {});
+                    hover(btn('song-button')); await sleep(intentLeadMs);
+                    var t0 = performance.now();
+                    btn('song-button').click(); await sleep(150); btn('video-button').click();
+                    await sleep(6000);
+                    var rev = smootherSince(t0), gens = {}, superseded = false;
+                    rev.forEach(function (e) {
+                        if (e.module === 'swap' && (e.event === 'out' || e.event === 'superseded')) gens[e.generation] = e.event;
+                        if (e.module === 'bridge' && (e.event === 'end' || e.event === 'abort') && e.reason === 'superseded') superseded = true;
+                    });
+                    var nGen = Object.keys(gens).length;
+                    L('RAPID', { silentMs: silentMs(t0, t0 + 3000), generations: JSON.stringify(gens), superseded: superseded, pass: nGen >= 2 && superseded });
+                    // R14: measured seek/play latencies (warm seeks set seekLeadS).
+                    var st = log.filter(function (e) { return e.tag === 'SMOOTHER' && e.module === 'bridge' && e.event === 'seek-timing'; });
+                    function col(pred, key) { return st.filter(pred).map(function (e) { return e[key]; }).filter(function (x) { return typeof x === 'number'; }); }
+                    var ws = col(function (e) { return e.phase === 'seek' && /^warm-/.test(e.kind); }, 'seekMs');
+                    var ls = col(function (e) { return e.phase === 'seek' && !/^warm-/.test(e.kind); }, 'seekMs');
+                    var wp = col(function (e) { return e.phase === 'play' && /^warm-/.test(e.kind); }, 'playMs');
+                    L('SEEKTIMING', { warmSeekN: ws.length, warmSeekP50: pct(ws, 0.5), warmSeekP90: pct(ws, 0.9), liveSeekN: ls.length, liveSeekP50: pct(ls, 0.5), warmPlayN: wp.length, warmPlayP50: pct(wp, 0.5) });
+                    // A row evaluated under a mapping that has since moved >2ms measured the
+                    // wrong interval: downgrade it rather than report it VALID.
+                    log.forEach(function (e) {
+                        if (!/^ROW /.test(e.tag) || e.verdict !== 'VALID' || e.offAtEval === null) return;
+                        if (Math.abs(clk.off - e.offAtEval) > 2) { e.verdict = 'INCONCLUSIVE'; e.covWhy = 'clock-moved'; e.onsetMs = null; e.silentMs = null; }
+                    });
+                    // Tap lag estimate: silence start after release in CONTROL rows (outgoing
+                    // stops at emptied; nothing else plays), median over valid rows.
+                    var lags = log.filter(function (e) { return /^ROW ctrl-/.test(e.tag) && e.verdict === 'VALID' && typeof e.silenceStartMs === 'number'; }).map(function (e) { return e.silenceStartMs; });
+                    L('TAPLAG', { n: lags.length, estMs: pct(lags, 0.5), values: JSON.stringify(lags) });
+                    var h = clk.hist;
+                    L('CLOCK', { ok: clockOk(), feeds: clk.feeds, unstamped: clk.unstamped, offMs: clk.off === null ? null : +clk.off.toFixed(2),
+                        moved100Ms: h.length > 100 ? +Math.abs(h[h.length - 1] - h[h.length - 101]).toFixed(2) : null, remaps: clk.remaps,
+                        breaks: clk.breaks.length, deliveryLatP50: pct(clk.lat, 0.5), deliveryLatP95: pct(clk.lat, 0.95), deliveryLatMax: pct(clk.lat, 1),
+                        points: rms.length, firstPointT: rms.length ? rms[0].t : null, lastPointT: rms.length ? rms[rms.length - 1].t : null,
+                        lastFeedAgoMs: clk.lastFeedAt ? Math.round(performance.now() - clk.lastFeedAt) : null });
+                    try { webkit.messageHandlers.visualizer.postMessage({ action: 'modeOff' }); } catch (e) {}
+                    post('RESULT ' + JSON.stringify(log));
+                }
+                // An exception inside the async chain would otherwise end the run
+                // silently and the harness would only see a timeout.
+                run().catch(function (e) { post('FAIL: probe threw ' + (e && e.stack || e) + '; log=' + JSON.stringify(log.slice(-40))); });
+            })();
+            """#, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        }
+        #endif
 
         let webView = WKWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
@@ -600,13 +1009,18 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                     // we feed the worklet ~real-time audio instead of a sliding window that
                     // floods + overflows its ring. Cap protects against a stalled tick; normal
                     // ticks yield ~800 frames (48 kHz / 60). Empty => nothing new, skip.
-                    let pcm = tap.drainNew(maxFrames: 4096)               // interleaved stereo, fresh only
+                    let (pcm, firstMs, lastMs) = tap.drainNewStamped(maxFrames: 4096)   // interleaved stereo, fresh only
                     guard !pcm.isEmpty else { return }
                     let b64 = pcm.withUnsafeBufferPointer { ptr in
                         Data(bytes: ptr.baseAddress!, count: ptr.count * MemoryLayout<Float>.stride)
                             .base64EncodedString()
                     }
-                    webView.evaluateJavaScript("window.__milkFeed && window.__milkFeed('\(b64)')")
+                    // Trailing args are capture timing for the Debug toggle probe: host-time
+                    // ms of the first/last frame, host-time ms at send, sample rate. The
+                    // visualizer's __milkFeed(b64) ignores them.
+                    let sendMs = AudioTap.hostMs(mach_absolute_time())
+                    let timing = String(format: "%.3f,%.3f,%.3f,%.0f", firstMs, lastMs, sendMs, tap.sampleRate)
+                    webView.evaluateJavaScript("window.__milkFeed && window.__milkFeed('\(b64)',\(timing))")
                 }
             }
             return t
@@ -620,7 +1034,19 @@ struct YouTubeMusicWebView: NSViewRepresentable {
         /// run only while active") — not just the feed — and "Try again" (modeOff->modeOn)
         /// can recreate a silent/denied tap.
         @MainActor private func updateCapture() {
-            let shouldCapture = modeActive && appActive && !windowMiniaturized && trackPlaying
+            var shouldCapture = modeActive && appActive && !windowMiniaturized && trackPlaying
+            #if DEBUG
+            // Toggle probe runs (YTM_TOGGLE_PROBE=1) measure exactly the moments these gates
+            // close: every toggle pauses the track, and the app losing frontmost stops the
+            // feed. Probe run u3 lost its feed for good at the first toggle (RMS frozen at
+            // 485 points, every row "no-points"). Hold capture on for the whole probe run.
+            let probeHold = ProcessInfo.processInfo.environment["YTM_TOGGLE_PROBE"] == "1"
+            if probeHold { shouldCapture = modeActive }
+            if probeHold && shouldCapture != (feedTimer != nil) {
+                NSLog("PERFPROBE: capture %@ (mode=%d active=%d mini=%d playing=%d)", shouldCapture ? "on" : "off",
+                      modeActive ? 1 : 0, appActive ? 1 : 0, windowMiniaturized ? 1 : 0, trackPlaying ? 1 : 0)
+            }
+            #endif
             guard let webView else { return }
             if shouldCapture {
                 if audioTap == nil {
@@ -628,6 +1054,9 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                     do {
                         try tap.start()
                     } catch {
+                        #if DEBUG
+                        NSLog("PERFPROBE: tap start failed: %@", String(describing: error))
+                        #endif
                         // A start() throw is a SETUP failure (no WebKit audio child yet,
                         // PID-translate miss, aggregate-device error) — NOT a TCC denial
                         // (denial surfaces as silent capture, not a throw). Report a generic,
@@ -760,7 +1189,14 @@ struct YouTubeMusicWebView: NSViewRepresentable {
                 Task { @MainActor in
                     self.viewModel.headerColor = color
                 }
-            } else if message.name == "visualizer",
+            }
+            #if DEBUG
+            if message.name == "perfProbe" {
+                NSLog("PERFPROBE: %@", String(describing: message.body))
+                return
+            }
+            #endif
+            if message.name == "visualizer",
                       let body = message.body as? [String: Any],
                       let action = body["action"] as? String {
                 // Only honor capture commands from a real YT Music page. This handler is
